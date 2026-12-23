@@ -16,9 +16,9 @@ public:
     {{CLASS}}() : mpc::Plugin(makeInfo())
     {
         addParam(mpc::floatParam("osc",    "Osc",    0.0f, 100.0f, 35.0f, "%", 0));
-        addParam(mpc::floatParam("filter", "Filter", 0.0f, 100.0f, 60.0f, "%", 0));
-        addParam(mpc::floatParam("delay",  "Delay",  0.0f, 100.0f, 40.0f, "%", 0));
-        addParam(mpc::floatParam("flow",   "Flow",   0.0f, 100.0f, 30.0f, "%", 0));
+        addParam(mpc::floatParam("filter", "Filter", 0.0f, 100.0f, 55.0f, "%", 0));
+        addParam(mpc::floatParam("delay",  "Delay",  0.0f, 100.0f, 65.0f, "%", 0));
+        addParam(mpc::floatParam("flow",   "Flow",   0.0f, 100.0f, 45.0f, "%", 0));
         addParam(mpc::floatParam("volume", "Volume", -40.0f, 0.0f, -12.0f, "dB", 1));
 {{MPE_ENABLE}}    }
 
@@ -37,7 +37,8 @@ public:
         std::fill(bufL_.begin(), bufL_.end(), 0.0f);
         std::fill(bufR_.begin(), bufR_.end(), 0.0f);
         for (int i = 0; i < 4; ++i) { phase_[i] = 0.0f; out_[i] = 0.0f; lfo_[i] = 0.25f * i; }
-        ic1_ = ic2_ = dcIn_ = dcOut_ = 0.0f;
+        ic1_ = ic2_ = buzz_ = 0.0f;
+        dampL_ = dampR_ = hpL_ = hpR_ = inL_ = inR_ = 0.0f;
         write_ = 0;
         note_ = -1;
         env_ = 0.0f;
@@ -56,8 +57,8 @@ public:
         const float tOsc = get(kOsc) * 0.01f, tCut = get(kFilter) * 0.01f;
         const float tDel = get(kDelay) * 0.01f, tFlow = get(kFlow) * 0.01f;
         const float tGain = std::pow(10.0f, get(kVolume) / 20.0f);
-        const float ratio[4] = { 1.0f, 1.503f, 0.498f, 2.997f };
-        const float rate[4]  = { 0.031f, 0.047f, 0.071f, 0.113f };
+        const float ratio[4] = { 1.0f, 1.586f, 1.994f, 3.436f };
+        const float rate[4]  = { 0.08f, 0.13f, 0.21f, 0.34f };
         int m = 0;
 
         for (int i = 0; i < ctx.numFrames; ++i)
@@ -88,7 +89,13 @@ public:
                 const float depth = osc_ * (0.6f + 0.5f * wander[(k + 1) % 4]);
                 out_[k] = std::sin(kTwoPi * (phase_[k] + depth * out_[(k + 3) % 4]));
             }
-            const float raw = 0.25f * (out_[0] + out_[1] + out_[2] + out_[3]);
+            // Machine vibration: a fast flutter whose speed drifts.
+            buzz_ += (27.0f + 14.0f * wander[1]) / sr_;
+            buzz_ -= std::floor(buzz_);
+            const float shake = 1.0f - 0.35f * (0.5f + 0.5f * std::sin(kTwoPi * buzz_));
+            const float swell = 0.75f + 0.25f * wander[0] + 0.15f * wander[2];
+            const float raw = (0.35f * out_[0] + 0.25f * out_[1] + 0.2f * out_[2]
+                             + 0.15f * out_[3] + 0.2f * out_[0] * out_[1]) * shake * swell;
 
             // Resonant low-pass filter.
             const float hz = mpc::clamp(60.0f * std::pow(150.0f, cut_) * (1.0f + 0.5f * wander[2]), 30.0f, 0.4f * sr_);
@@ -101,17 +108,22 @@ public:
             const float dry = v2 * env_;
 
             // Cross-feeding stereo delay, soft clipped so it cannot run away.
-            const float dL = readDelay(bufL_, 0.37f + 0.08f * wander[0]);
-            const float dR = readDelay(bufR_, 0.53f + 0.11f * wander[3]);
-            const float fb = 0.85f * del_;
-            bufL_[write_] = std::tanh(dry + fb * dR);
-            bufR_[write_] = std::tanh(fb * dL);
+            const float dL = readDelay(bufL_, 0.0217f + 0.0015f * wander[0]);
+            const float dR = readDelay(bufR_, 0.0323f + 0.0022f * wander[3]);
+            const float fb = 0.93f * del_;
+            dampL_ += 0.45f * (dR - dampL_);
+            dampR_ += 0.45f * (dL - dampR_);
+            bufL_[write_] = std::tanh(0.6f * dry + fb * dampL_);
+            bufR_[write_] = std::tanh(fb * dampR_ - 0.3f * dry);
             write_ = (write_ + 1) % size_;
 
             const float left = dry + del_ * dL;
             const float right = dry + del_ * dR;
-            outL[i] = std::tanh(left) * gain_;
-            if (outR) outR[i] = std::tanh(right) * gain_;
+            // Remove inaudible drift so the speakers only get sound.
+            hpL_ = left - inL_ + 0.996f * hpL_;   inL_ = left;
+            hpR_ = right - inR_ + 0.996f * hpR_;  inR_ = right;
+            outL[i] = std::tanh(hpL_) * gain_;
+            if (outR) outR[i] = std::tanh(hpR_) * gain_;
         }
     }
 
@@ -157,7 +169,8 @@ private:
 
     std::vector<float> bufL_, bufR_;
     float phase_[4] = {}, out_[4] = {}, lfo_[4] = {};
-    float ic1_ = 0.0f, ic2_ = 0.0f, dcIn_ = 0.0f, dcOut_ = 0.0f;
+    float ic1_ = 0.0f, ic2_ = 0.0f, buzz_ = 0.0f;
+    float dampL_ = 0.0f, dampR_ = 0.0f, hpL_ = 0.0f, hpR_ = 0.0f, inL_ = 0.0f, inR_ = 0.0f;
     float osc_ = 0.0f, cut_ = 0.5f, del_ = 0.0f, flow_ = 0.0f, gain_ = 0.25f;
     float env_ = 0.0f, freq_ = 110.0f, sr_ = 44100.0f;
     int   write_ = 0, size_ = 0, note_ = -1;
