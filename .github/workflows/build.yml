@@ -1,0 +1,24 @@
+name: Build Force Drone
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get Akai's SDK
+        run: git clone --depth 1 https://github.com/inmusic-software/mpc-plugin-builder-sdk.git sdk
+      - name: Build the plugin
+        run: |
+          src=$(ls sdk/templates/instrument/src/*.cpp)
+          cp drone.cpp "$src"
+          cd sdk
+          python3 tools/new_plugin.py "Force Drone" --vendor "Zoe" --kind instrument
+          project=$(ls -td plugins/*/ | head -1)
+          rm -f "${project}ui.json"
+          python3 tools/build.py "$project"
+          mkdir ../out
+          cp -r "${project}build/"*" - VST - "* ../out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ForceDrone
+          path: out/
